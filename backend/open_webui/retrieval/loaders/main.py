@@ -1,7 +1,12 @@
 import asyncio
 import json
 import logging
+import os
+import shutil
 import sys
+import tarfile
+import tempfile
+import zipfile
 
 import ftfy
 import requests
@@ -249,10 +254,148 @@ class Loader:
         self.metadata = kwargs.get('metadata', {})
         self.kwargs = kwargs
 
+    _ARCHIVE_CONTENT_TYPES = frozenset({
+        'application/zip',
+        'application/x-zip-compressed',
+        'application/x-tar',
+        'application/gzip',
+        'application/x-gzip',
+        'application/x-bzip2',
+        'application/x-xz',
+    })
+
+    _ARCHIVE_EXTENSIONS = frozenset({'zip', 'tar', 'tgz', 'tbz2', 'tzx'})
+
+    @staticmethod
+    def _is_archive_file(filename: str, file_content_type: str) -> bool:
+        low = filename.lower()
+        if (
+            low.endswith('.tar.gz')
+            or low.endswith('.tar.bz2')
+            or low.endswith('.tar.xz')
+        ):
+            return True
+        ext = low.split('.')[-1]
+        return ext in Loader._ARCHIVE_EXTENSIONS or file_content_type in Loader._ARCHIVE_CONTENT_TYPES
+
     def load(self, filename: str, file_content_type: str, file_path: str) -> list[Document]:
+        if self._is_archive_file(filename, file_content_type):
+            return self._load_archive(file_path, filename, file_content_type)
         loader = self._get_loader(filename, file_content_type, file_path)
         docs = loader.load()
         return [Document(page_content=ftfy.fix_text(doc.page_content), metadata=doc.metadata) for doc in docs]
+
+    def _load_archive(self, archive_path: str, filename: str, file_content_type: str) -> list[Document]:
+        _MAX_MEMBERS = 1000
+        _MAX_EXTRACT_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
+
+        extract_dir = tempfile.mkdtemp(prefix='owui_archive_')
+        archive_docs = []
+        try:
+            low = filename.lower()
+            if low.endswith('.zip') or file_content_type in (
+                'application/zip',
+                'application/x-zip-compressed',
+            ):
+                with zipfile.ZipFile(archive_path, 'r') as zf:
+                    all_infos = zf.infolist()
+                    if len(all_infos) > _MAX_MEMBERS:
+                        raise ValueError(
+                            f'Archive contains {len(all_infos)} files '
+                            f'(max {_MAX_MEMBERS}).'
+                        )
+                    for info in all_infos:
+                        name = info.filename
+                        if info.is_dir():
+                            continue
+                        self._check_archive_member_path(name)
+                        if info.file_size > _MAX_EXTRACT_BYTES:
+                            raise ValueError(
+                                f'Archive member {name} exceeds size limit.'
+                            )
+                        zf.extract(info, extract_dir)
+                        member_path = os.path.join(extract_dir, name)
+                        member_content_type = self._guess_member_content_type(name)
+                        docs = self.load(name, member_content_type, member_path)
+                        archive_docs.extend(docs)
+            else:
+                mode = 'r'
+                if low.endswith('.tar.gz') or low.endswith('.tgz') or file_content_type in (
+                    'application/gzip',
+                    'application/x-gzip',
+                ):
+                    mode = 'r:gz'
+                elif low.endswith('.tar.bz2') or low.endswith('.tbz2') or file_content_type in (
+                    'application/x-bzip2',
+                ):
+                    mode = 'r:bz2'
+                elif low.endswith('.tar.xz') or low.endswith('.tzx'):
+                    mode = 'r:xz'
+                elif low.endswith('.tar') or file_content_type == 'application/x-tar':
+                    mode = 'r:'
+
+                with tarfile.open(archive_path, mode) as tf:
+                    members = tf.getmembers()
+                    if len(members) > _MAX_MEMBERS:
+                        raise ValueError(
+                            f'Archive contains {len(members)} members '
+                            f'(max {_MAX_MEMBERS}).'
+                        )
+                    for member in members:
+                        if not member.isfile():
+                            continue
+                        name = member.name
+                        self._check_archive_member_path(name)
+                        if member.size > _MAX_EXTRACT_BYTES:
+                            raise ValueError(
+                                f'Archive member {name} exceeds size limit.'
+                            )
+                        tf.extract(member, extract_dir)
+                        member_path = os.path.join(extract_dir, name)
+                        member_content_type = self._guess_member_content_type(name)
+                        docs = self.load(name, member_content_type, member_path)
+                        archive_docs.extend(docs)
+        finally:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+
+        return archive_docs
+
+    @staticmethod
+    def _check_archive_member_path(name: str) -> None:
+        if os.path.isabs(name) or '..' in os.path.normpath(name).split(os.sep):
+            raise ValueError(
+                f'Archive member "{name}" uses an absolute or parent-reference '
+                f'path and is rejected for security reasons.'
+            )
+
+    @staticmethod
+    def _guess_member_content_type(name: str) -> str:
+        ext = name.split('.')[-1].lower()
+        _MAP = {
+            'pdf': 'application/pdf',
+            'csv': 'text/csv',
+            'md': 'text/markdown',
+            'txt': 'text/plain',
+            'html': 'text/html',
+            'htm': 'text/html',
+            'json': 'application/json',
+            'xml': 'application/xml',
+            'yaml': 'application/x-yaml',
+            'yml': 'application/x-yaml',
+            'toml': 'application/toml',
+            'py': 'text/x-python',
+            'js': 'text/javascript',
+            'ts': 'text/typescript',
+            'css': 'text/css',
+            'rs': 'text/rust',
+            'go': 'text/x-go',
+            'java': 'text/x-java',
+            'sh': 'application/x-sh',
+            'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        }
+        return _MAP.get(ext, 'application/octet-stream')
 
     async def aload(self, filename: str, file_content_type: str, file_path: str) -> list[Document]:
         """
